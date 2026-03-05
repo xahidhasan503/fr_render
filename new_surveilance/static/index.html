@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Smart Attendance System</title>
+    <style>
+        body { font-family: sans-serif; display: flex; flex-direction: column; align-items: center; margin-top: 50px; background-color: #f0f2f5; }
+        #video-feed { border: 2px solid #333; max-width: 80%; height: auto; display: block; margin-bottom: 20px; }
+        .controls button { padding: 10px 20px; margin: 5px; border: none; border-radius: 5px; cursor: pointer; font-size: 16px; }
+        #startRawBtn { background-color: #007bff; color: white; }
+        #toggleProcessedBtn { background-color: #28a745; color: white; } /* Renamed ID */
+        #stopBtn { background-color: #dc3545; color: white; }
+        #status { margin-top: 20px; font-weight: bold; color: #333; }
+        .info-box { background-color: #fff; padding: 15px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); margin-top: 20px; width: 80%; max-width: 600px; }
+        pre { background-color: #eee; padding: 10px; border-radius: 5px; overflow-x: auto; }
+        #notifications {
+            margin-top: 20px;
+            width: 80%;
+            max-width: 600px;
+            background-color: #fff;
+            border-radius: 8px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            padding: 15px;
+            max-height: 200px;
+            overflow-y: auto;
+            border: 1px solid #ddd;
+        }
+        .notification-item {
+            padding: 8px;
+            border-bottom: 1px solid #eee;
+            font-size: 0.9em;
+        }
+        .notification-item:last-child {
+            border-bottom: none;
+        }
+        .notification-item.alert {
+            background-color: #ffe0e0;
+            border-left: 5px solid #dc3545;
+        }
+        .notification-item.info {
+            background-color: #e0f7fa;
+            border-left: 5px solid #007bff;
+        }
+    </style>
+</head>
+<body>
+    <h1>Smart Attendance System</h1>
+    <br>
+    <div>
+        <label for="cameraSelect">Choose Camera: </label>
+        <select id="cameraSelect">
+            <option value="">Loading cameras...</option>
+        </select>
+    </div>
+    <br>
+    <video id="webcam" width="320" height="240" autoplay muted style="border:2px solid #333; margin-bottom:10px;"></video>
+    <canvas id="snapshot" width="320" height="240" style="display:none;"></canvas>
+    <img id="processed-frame" width="320" height="240" alt="Processed Frame" style="border:2px solid #007bff; margin-bottom:20px;">
+    <div>
+        <button id="startWebcamBtn">Start Webcam</button>
+        <button id="maskedFrBtn">Masked FR</button>
+        <button id="detectMaskBtn">Detect Mask</button>
+        <button id="stopWebcamBtn" disabled>Close Camera</button>
+        <span id="streamStatus" style="margin-left:15px; color:#333;"></span>
+    </div>
+
+
+    <h2>Notifications</h2>
+    <div id="notifications">
+        <p>Connecting to notifications...</p>
+    </div>
+
+    <script>
+
+        const videoFeed = document.getElementById('video-feed');
+        const statusDiv = document.getElementById('status');
+        const startRawBtn = document.getElementById('startRawBtn');
+        const toggleProcessedBtn = document.getElementById('toggleProcessedBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const notificationsDiv = document.getElementById('notifications');
+
+        let videoWebSocket;
+        let notificationWebSocket;
+        let currentStreamType = null;
+
+        let ws_scheme = window.location.protocol === "https:" ? "wss" : "ws";
+        let stream_url = `${ws_scheme}://${window.location.host}/ws/client-stream`;
+        let masked_stream_url = `${ws_scheme}://${window.location.host}/ws/stream-masked-fr`;
+        let detectMask_url = `${ws_scheme}://${window.location.host}/ws/client-stream-mask`;
+        let notification_url = `${ws_scheme}://${window.location.host}/ws/notifications`;
+
+        const cameraSelect = document.getElementById('cameraSelect');
+
+        async function getConnectedCameras() {
+            // We request permission first, otherwise device labels might be empty
+            await navigator.mediaDevices.getUserMedia({ video: true });
+            
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const videoDevices = devices.filter(device => device.kind === 'videoinput');
+
+            cameraSelect.innerHTML = ''; // Clear existing options
+            videoDevices.forEach((device, index) => {
+                const option = document.createElement('option');
+                option.value = device.deviceId;
+                option.text = device.label || `Camera ${index + 1}`;
+                cameraSelect.appendChild(option);
+            });
+        }
+
+        // Call this when the page loads
+        getConnectedCameras();
+
+        function closeVideoWebSocket() {
+            if (videoWebSocket) {
+                videoWebSocket.close();
+                videoWebSocket = null;
+            }
+            if (videoFeed.src && videoFeed.src.startsWith('blob:')) {
+                URL.revokeObjectURL(videoFeed.src);
+                videoFeed.src = "https://placehold.co/640x480/cccccc/000000?text=Stream+Stopped";
+            }
+            statusDiv.textContent = "Stream Status: Disconnected";
+        
+            startRawBtn.disabled = false;
+            toggleProcessedBtn.disabled = false;
+            stopBtn.disabled = true;
+            currentStreamType = null;
+            updateToggleButtonText();
+        }
+
+        function displayNotification(notificationData) {
+            const notificationsDiv = document.getElementById('notifications');
+            let html = notificationsDiv.innerHTML;
+            if (notificationData.type === "attendance") {
+                html += `<div class="notification-item info">
+                    Attendance marked for <b>${notificationData.name}</b> at ${notificationData.time} (${notificationData.status})
+                </div>`;
+            } else if (notificationData.type === "event_notification") {
+                html += `<div class="notification-item alert">
+                    Event: ${notificationData.event_type} for ${notificationData.person_id} at ${notificationData.timestamp}
+                </div>`;
+            } else if (notificationData.type === "frame_summary") {
+                html += `<div class="notification-item alert">
+                    Summary: </br>
+                    Person Count: ${notificationData.total_faces} </br>
+                    Known:  ${notificationData.known_faces} </br>
+                    Unknown: ${notificationData.unknown_faces}
+                </div>`;
+            }
+            notificationsDiv.innerHTML = html;
+        }
+
+        function connectNotificationWebSocket() {
+            if (notificationWebSocket && (notificationWebSocket.readyState === WebSocket.OPEN || notificationWebSocket.readyState === WebSocket.CONNECTING)) {
+                console.log("Notification WebSocket already open or connecting.");
+                return;
+            }
+
+            notificationsDiv.innerHTML = '<p>Connecting to notifications...</p>';
+            notificationWebSocket = new WebSocket(notification_url);
+
+            notificationWebSocket.onopen = (event) => {
+                console.log("Notification WebSocket opened:", event);
+                notificationsDiv.innerHTML = '<p>Connected. Waiting for events...</p>';
+            };
+
+            notificationWebSocket.onmessage = (event) => {
+                const notificationData = JSON.parse(event.data);
+                console.log("Notification received:", notificationData);
+                displayNotification(notificationData);
+            };
+
+            notificationWebSocket.onclose = (event) => {
+                console.log("Notification WebSocket closed:", event);
+                notificationsDiv.innerHTML = '<p>Disconnected from notifications. Attempting to reconnect...</p>';
+                setTimeout(connectNotificationWebSocket, 3000);
+            };
+
+            notificationWebSocket.onerror = (error) => {
+                console.error("Notification WebSocket error:", error);
+                notificationsDiv.innerHTML = '<p style="color: red;">Error connecting to notifications. Attempting to reconnect...</p>';
+                setTimeout(connectNotificationWebSocket, 3000);
+            };
+        }
+
+        const webcam = document.getElementById('webcam');
+        const snapshot = document.getElementById('snapshot');
+        const processedFrame = document.getElementById('processed-frame');
+        const startWebcamBtn = document.getElementById('startWebcamBtn');
+        const maskedFrBtn = document.getElementById('maskedFrBtn');
+        const detectMaskBtn = document.getElementById('detectMaskBtn');
+        const stopWebcamBtn = document.getElementById('stopWebcamBtn');
+        const streamStatus = document.getElementById('streamStatus');
+        let ws = null;
+        let webcamStream = null;
+        let streaming = false;
+
+        async function startWebcamAndStream() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                streamStatus.textContent = "Camera access not supported.";
+                return;
+            }
+            try {
+                // webcamStream = await navigator.mediaDevices.getUserMedia({ video: true });
+                const selectedDeviceId = cameraSelect.value;
+                const constraints = {
+                    video: {
+                        deviceId: selectedDeviceId ? { exact: selectedDeviceId } : undefined
+                    }
+                };
+                webcamStream = await navigator.mediaDevices.getUserMedia(constraints);
+                
+                webcam.srcObject = webcamStream;
+                streaming = true;
+                startWebcamBtn.disabled = true;
+                stopWebcamBtn.disabled = false;
+                streamStatus.textContent = "Streaming...";
+                ws = new WebSocket(stream_url);
+                ws.binaryType = 'arraybuffer';
+
+                ws.onopen = () => {
+                    sendFrameLoop();
+                };
+
+                ws.onmessage = (event) => {
+                    const blob = new Blob([event.data], { type: 'image/jpeg' });
+                    processedFrame.src = URL.createObjectURL(blob);
+                    processedFrame.onload = () => URL.revokeObjectURL(processedFrame.src);
+                };
+
+                ws.onclose = () => {
+                    streamStatus.textContent = "Camera closed.";
+                    startWebcamBtn.disabled = false;
+                    detectMaskBtn.disabled = false;
+                    stopWebcamBtn.disabled = true;
+                };
+
+                ws.onerror = (err) => {
+                    streamStatus.textContent = "Connections error.";
+                    startWebcamBtn.disabled = false;
+                    detectMaskBtn.disabled = false;
+                    stopWebcamBtn.disabled = true;
+                };
+            } catch (e) {
+                streamStatus.textContent = "Could not access webcam.";
+            }
+        }
+
+        async function maskedFrStream() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                streamStatus.textContent = "Camera access not supported.";
+                return;
+            }
+            try {
+                webcamStream = await navigator.mediaDevices.getUserMedia({ video: true });
+                webcam.srcObject = webcamStream;
+                streaming = true;
+                startWebcamBtn.disabled = true;
+                stopWebcamBtn.disabled = false;
+                streamStatus.textContent = "Streaming...";
+                ws = new WebSocket(masked_stream_url);
+                ws.binaryType = 'arraybuffer';
+
+                ws.onopen = () => {
+                    sendFrameLoop();
+                };
+
+                ws.onmessage = (event) => {
+                    const blob = new Blob([event.data], { type: 'image/jpeg' });
+                    processedFrame.src = URL.createObjectURL(blob);
+                    processedFrame.onload = () => URL.revokeObjectURL(processedFrame.src);
+                };
+
+                ws.onclose = () => {
+                    streamStatus.textContent = "Camera closed.";
+                    startWebcamBtn.disabled = false;
+                    detectMaskBtn.disabled = false;
+                    stopWebcamBtn.disabled = true;
+                };
+
+                ws.onerror = (err) => {
+                    streamStatus.textContent = "Connections error.";
+                    startWebcamBtn.disabled = false;
+                    detectMaskBtn.disabled = false;
+                    stopWebcamBtn.disabled = true;
+                };
+            } catch (e) {
+                streamStatus.textContent = "Could not access webcam.";
+            }
+        }
+
+        async function detectMaskStream() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                streamStatus.textContent = "Camera access not supported.";
+                return;
+            }
+            try {
+                webcamStream = await navigator.mediaDevices.getUserMedia({ video: true });
+                webcam.srcObject = webcamStream;
+                streaming = true;
+                startWebcamBtn.disabled = true;
+                detectMaskBtn.disabled = true;
+                stopWebcamBtn.disabled = false;
+                streamStatus.textContent = "Streaming...";
+                ws = new WebSocket(detectMask_url);
+                ws.binaryType = 'arraybuffer';
+
+                ws.onopen = () => {
+                    sendFrameLoop();
+                };
+
+                ws.onmessage = (event) => {
+                    // Show processed frame
+                    const blob = new Blob([event.data], { type: 'image/jpeg' });
+                    processedFrame.src = URL.createObjectURL(blob);
+                    processedFrame.onload = () => URL.revokeObjectURL(processedFrame.src);
+                };
+
+                ws.onclose = () => {
+                    streamStatus.textContent = "WebSocket closed.";
+                    startWebcamBtn.disabled = false;
+                    detectMaskBtn.disabled = false;
+                    stopWebcamBtn.disabled = true;
+                };
+
+                ws.onerror = (err) => {
+                    streamStatus.textContent = "WebSocket error.";
+                    startWebcamBtn.disabled = false;
+                    detectMaskBtn.disabled = false;
+                    stopWebcamBtn.disabled = true;
+                };
+            } catch (e) {
+                streamStatus.textContent = "Could not access webcam.";
+            }
+        }
+
+        function stopWebcamAndStream() {
+            streaming = false;
+            if (ws) {
+                ws.close();
+                ws = null;
+            }
+            if (webcamStream) {
+                webcamStream.getTracks().forEach(track => track.stop());
+                webcam.srcObject = null;
+                webcamStream = null;
+            }
+            startWebcamBtn.disabled = false;
+            detectMaskBtn.disabled = false;
+            stopWebcamBtn.disabled = true;
+            streamStatus.textContent = "Stopped.";
+        }
+
+        function sendFrameLoop() {
+            if (!streaming || !ws || ws.readyState !== WebSocket.OPEN) return;
+            const ctx = snapshot.getContext('2d');
+            ctx.drawImage(webcam, 0, 0, snapshot.width, snapshot.height);
+            snapshot.toBlob(blob => {
+                if (ws && ws.readyState === WebSocket.OPEN && blob) {
+                    blob.arrayBuffer().then(buf => ws.send(buf));
+                }
+
+                setTimeout(sendFrameLoop, 150);
+            }, 'image/jpeg');
+        }
+
+        startWebcamBtn.onclick = startWebcamAndStream;
+        detectMaskBtn.onclick = detectMaskStream;
+        maskedFrBtn.onclick = maskedFrStream;
+        stopWebcamBtn.onclick = stopWebcamAndStream;
+        connectNotificationWebSocket();
+    </script>
+    
+</body>
+</html>

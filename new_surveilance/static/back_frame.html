@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Smart Attendance - Dual Monitor</title>
+    <style>
+        body { font-family: 'Segoe UI', sans-serif; background-color: #f0f2f5; margin: 0; padding: 20px; display: flex; flex-direction: column; align-items: center; }
+        .dashboard-container { display: flex; gap: 20px; justify-content: center; flex-wrap: wrap; width: 100%; max-width: 1400px; }
+        
+        /* Individual Camera Panels */
+        .camera-panel { background: #fff; padding: 15px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); flex: 1; min-width: 450px; text-align: center; }
+        .camera-panel h2 { margin-top: 0; color: #333; border-bottom: 2px solid #eee; padding-bottom: 10px; }
+        
+        .stream-img { 
+            width: 100%; height: auto; background: #000; border-radius: 8px; 
+            border: 3px solid #ddd; margin-bottom: 15px; min-height: 300px;
+        }
+        
+        .status-indicator { font-size: 0.9em; font-weight: bold; margin-bottom: 10px; color: #dc3545; }
+        .status-online { color: #28a745; }
+
+        .controls button { padding: 10px 20px; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; transition: 0.3s; }
+        .btn-start { background: #007bff; color: white; }
+        .btn-stop { background: #6c757d; color: white; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+        /* Shared Notifications Section */
+        #notifications-container { margin-top: 30px; width: 100%; max-width: 935px; background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        #notifications { max-height: 300px; overflow-y: auto; border: 1px solid #eee; padding: 10px; border-radius: 8px; }
+        .log-entry { padding: 8px; border-bottom: 1px solid #f9f9f9; font-size: 0.85em; display: flex; justify-content: space-between; }
+        .check-in-log { border-left: 4px solid #28a745; background: #f4fff4; }
+        .check-out-log { border-left: 4px solid #007bff; background: #f4f9ff; }
+    </style>
+</head>
+<body>
+
+    <h1>Smart Attendance Control Center</h1>
+
+    <div class="dashboard-container">
+        <div class="camera-panel" id="panel-checkin">
+            <h2>Station: CHECK-IN</h2>
+            <div id="status-in" class="status-indicator">OFFLINE</div>
+            <img id="frame-in" class="stream-img" src="https://placehold.co/640x480/000000/FFFFFF?text=Check-In+Offline">
+            <div class="controls">
+                <button id="start-in" class="btn-start">Connect Check-In</button>
+                <button id="stop-in" class="btn-stop" disabled>Disconnect</button>
+            </div>
+        </div>
+
+        <div class="camera-panel" id="panel-checkout">
+            <h2>Station: CHECK-OUT</h2>
+            <div id="status-out" class="status-indicator">OFFLINE</div>
+            <img id="frame-out" class="stream-img" src="https://placehold.co/640x480/000000/FFFFFF?text=Check-Out+Offline">
+            <div class="controls">
+                <button id="start-out" class="btn-start">Connect Check-Out</button>
+                <button id="stop-out" class="btn-stop" disabled>Disconnect</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="notifications-container">
+        <h3>Live Activity Logs</h3>
+        <div id="notifications">
+            <p style="color: #999;">System ready. Awaiting connections...</p>
+        </div>
+    </div>
+
+    <script>
+        const ws_scheme = window.location.protocol === "https:" ? "wss" : "ws";
+        const host = window.location.host;
+
+        // Reusable function to manage a WebSocket stream
+        function setupCameraStream(endpoint, imgId, statusId, startBtnId, stopBtnId) {
+            const img = document.getElementById(imgId);
+            const status = document.getElementById(statusId);
+            const startBtn = document.getElementById(startBtnId);
+            const stopBtn = document.getElementById(stopBtnId);
+            let ws = null;
+
+            startBtn.onclick = () => {
+                ws = new WebSocket(`${ws_scheme}://${host}/ws/${endpoint}`);
+                ws.binaryType = 'arraybuffer';
+
+                ws.onopen = () => {
+                    status.textContent = "CONNECTED - LIVE";
+                    status.className = "status-indicator status-online";
+                    startBtn.disabled = true;
+                    stopBtn.disabled = false;
+                };
+
+                ws.onmessage = (event) => {
+                    const blob = new Blob([event.data], { type: 'image/jpeg' });
+                    const url = URL.createObjectURL(blob);
+                    img.src = url;
+                    img.onload = () => URL.revokeObjectURL(url);
+                };
+
+                ws.onclose = () => {
+                    status.textContent = "OFFLINE";
+                    status.className = "status-indicator";
+                    startBtn.disabled = false;
+                    stopBtn.disabled = true;
+                    img.src = `https://placehold.co/640x480/000000/FFFFFF?text=${endpoint}+Offline`;
+                };
+            };
+            stopBtn.onclick = () => { if (ws) ws.close(); };
+        }
+
+        // Initialize both streams
+        setupCameraStream('stream-checkin', 'frame-in', 'status-in', 'start-in', 'stop-in');
+        setupCameraStream('stream-checkout', 'frame-out', 'status-out', 'start-out', 'stop-out');
+
+        // Handle Unified Notifications
+        const notificationWs = new WebSocket(`${ws_scheme}://${host}/ws/notifications`);
+        const logsDiv = document.getElementById('notifications');
+
+        notificationWs.onmessage = (event) => {
+            const data = JSON.parse(event.data);
+            const entry = document.createElement('div');
+            
+            // Apply different styling based on which station sent the data
+            const typeClass = data.station === 'in' ? 'check-in-log' : 'check-out-log';
+            entry.className = `log-entry ${typeClass}`;
+            
+            entry.innerHTML = `
+                <span><strong>[${data.station.toUpperCase()}]</strong> ${data.name}</span>
+                <span>${data.time}</span>
+            `;
+            logsDiv.prepend(entry);
+        };
+    </script>
+</body>
+</html>
